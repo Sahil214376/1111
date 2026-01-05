@@ -1,0 +1,243 @@
+import os
+import logging
+from datetime import datetime
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    WebAppInfo,
+)
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+)
+
+# ---------------- CONFIG ----------------
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_IDS = [5470802079]
+
+MIN_INVESTMENT = 10
+STANDARD_RATE = 0.035
+PREMIUM_RATE = 0.04
+PREMIUM_THRESHOLD = 3000
+REFERRAL_RATE = 0.02
+INVESTMENT_DAYS = 30
+WEB_APP_URL = "https://example.com"
+
+# ---------------- STORAGE ----------------
+users_db = {}
+referrals_db = {}
+
+# ---------------- LOGGING ----------------
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+# ---------------- HELPERS ----------------
+def is_admin(user_id):
+    return user_id in ADMIN_IDS
+
+
+def calculate_daily_profit(amount):
+    rate = PREMIUM_RATE if amount >= PREMIUM_THRESHOLD else STANDARD_RATE
+    return amount * rate, rate
+
+
+def get_plan(amount):
+    if amount >= PREMIUM_THRESHOLD:
+        return "Premium", PREMIUM_RATE, "4%"
+    return "Standard", STANDARD_RATE, "3.5%"
+
+
+# ---------------- ACCOUNT VIEW ----------------
+async def show_account_view(user_id, send_func):
+    user = users_db.get(user_id)
+    if not user:
+        await send_func("❌ Please /start first")
+        return
+
+    daily_profit = sum(
+        calculate_daily_profit(i["amount"])[0]
+        for i in user["active_investments"]
+    )
+
+    text = f"""
+📊 <b>YOUR ACCOUNT</b>
+
+💰 Balance: ${user['balance']:.2f}
+📈 Active Investment: ${user['total_investment']:.2f}
+💵 Total Profit: ${user['total_profit']:.2f}
+📊 Daily Profit: ${daily_profit:.2f}
+
+👥 Referrals: {len(referrals_db.get(user_id, []))}
+💸 Referral Earnings: ${user['referral_earnings']:.2f}
+
+📅 Joined: {user['joined'].strftime('%Y-%m-%d')}
+"""
+    await send_func(text, parse_mode="HTML")
+
+
+# ---------------- START ----------------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    uid = user.id
+
+    referrer = int(context.args[0]) if context.args and context.args[0].isdigit() else None
+
+    if uid not in users_db:
+        users_db[uid] = {
+            "joined": datetime.now(),
+            "balance": 0.0,
+            "total_investment": 0.0,
+            "total_profit": 0.0,
+            "referral_earnings": 0.0,
+            "referred_by": referrer,
+            "active_investments": [],
+        }
+
+        if referrer and referrer in users_db:
+            referrals_db.setdefault(referrer, []).append(uid)
+
+    keyboard = [
+        [InlineKeyboardButton("📱 Open App", web_app=WebAppInfo(url=WEB_APP_URL))],
+        [
+            InlineKeyboardButton("💰 Deposit", callback_data="deposit"),
+            InlineKeyboardButton("💸 Withdraw", callback_data="withdraw"),
+        ],
+        [
+            InlineKeyboardButton("📊 My Account", callback_data="account"),
+            InlineKeyboardButton("👥 Referral", callback_data="referral"),
+        ],
+    ]
+
+    await update.message.reply_text(
+        "✨ <b>WELCOME TO AI POWER GANG</b>",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="HTML",
+    )
+
+
+# ---------------- BUTTON HANDLER ----------------
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = q.from_user.id
+
+    if q.data == "account":
+        await show_account_view(uid, lambda t, **k: q.edit_message_text(t, **k))
+
+    elif q.data == "deposit":
+        await q.edit_message_text(
+            "💰 Send USDT (TRC20)\nMinimum $10\nContact admin after payment.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("« Back", callback_data="back")]]
+            ),
+        )
+
+    elif q.data == "withdraw":
+        bal = users_db[uid]["balance"]
+        if bal < MIN_INVESTMENT:
+            await q.answer("Minimum withdrawal $10", show_alert=True)
+            return
+        await q.edit_message_text(f"💸 Your balance: ${bal:.2f}\nContact admin.")
+
+    elif q.data == "referral":
+        bot = await context.bot.get_me()
+        link = f"https://t.me/{bot.username}?start={uid}"
+        await q.edit_message_text(
+            f"👥 <b>Your Referral Link</b>\n<code>{link}</code>",
+            parse_mode="HTML",
+        )
+
+    elif q.data == "back":
+        await start(update, context)
+
+
+# ---------------- CALCULATOR ----------------
+async def calc(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /calc amount")
+        return
+
+    amount = float(context.args[0])
+    if amount < MIN_INVESTMENT:
+        await update.message.reply_text(f"Minimum ${MIN_INVESTMENT}")
+        return
+
+    plan, rate, rate_str = get_plan(amount)
+    daily = amount * rate
+
+    await update.message.reply_text(
+        f"""
+🧮 <b>ROI CALC</b>
+
+💰 Amount: ${amount}
+📊 Plan: {plan} ({rate_str})
+
+📈 Daily: ${daily:.2f}
+📆 Monthly: ${daily*30:.2f}
+""",
+        parse_mode="HTML",
+    )
+
+
+# ---------------- ADMIN: ADD INVESTMENT ----------------
+async def add_investment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+
+    uid = int(context.args[0])
+    amount = float(context.args[1])
+    if amount <= 0 or uid not in users_db:
+        return
+
+    users_db[uid]["active_investments"].append(
+        {"amount": amount, "days_left": INVESTMENT_DAYS}
+    )
+    users_db[uid]["total_investment"] += amount
+
+    ref = users_db[uid]["referred_by"]
+    if ref and ref in users_db:
+        bonus = amount * REFERRAL_RATE
+        users_db[ref]["balance"] += bonus
+        users_db[ref]["referral_earnings"] += bonus
+
+    await update.message.reply_text("✅ Investment added")
+
+
+# ---------------- DAILY PROFIT ----------------
+async def distribute_profits(context: ContextTypes.DEFAULT_TYPE):
+    for uid, user in users_db.items():
+        total = 0
+        for inv in user["active_investments"][:]:
+            if inv["days_left"] <= 0:
+                user["active_investments"].remove(inv)
+                continue
+            profit, _ = calculate_daily_profit(inv["amount"])
+            total += profit
+            inv["days_left"] -= 1
+
+        if total > 0:
+            user["balance"] += total
+            user["total_profit"] += total
+
+
+# ---------------- MAIN ----------------
+def main():
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("calc", calc))
+    app.add_handler(CommandHandler("add_investment", add_investment))
+    app.add_handler(CallbackQueryHandler(button_handler))
+
+    app.job_queue.run_repeating(distribute_profits, interval=86400, first=10)
+
+    logger.info("🚀 Bot started")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
